@@ -1,0 +1,488 @@
+<?xml version="1.0" encoding="utf-8"?>
+<roblox version="4">
+  <Meta name="ExplicitAutoJoints">true</Meta>
+  <External>null</External>
+  <External>nil</External>
+<Item class="Workspace"><Properties><string name="Name">Workspace</string></Properties></Item><Item class="Lighting"><Properties><string name="Name">Lighting</string></Properties></Item><Item class="Players"><Properties><string name="Name">Players</string></Properties></Item><Item class="ReplicatedStorage"><Properties><string name="Name">ReplicatedStorage</string></Properties><Item class="Folder"><Properties><string name="Name">CritterRushRemotes</string></Properties><Item class="RemoteEvent"><Properties><string name="Name">ThrowFood</string></Properties></Item><Item class="RemoteEvent"><Properties><string name="Name">Notice</string></Properties></Item></Item></Item><Item class="ServerScriptService"><Properties><string name="Name">ServerScriptService</string></Properties><Item class="Script"><Properties><string name="Name">CritterRushServer</string><ProtectedString name="Source">-- CRITTER RUSH: ORIGINAL ENHANCED STARTER GAME
+-- ServerScriptService/CritterRushServer
+-- Server-authoritative catching, coins, upgrades, plots and training.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Debris = game:GetService("Debris")
+local Workspace = game:GetService("Workspace")
+
+local old = Workspace:FindFirstChild("CritterRushWorld")
+if old then old:Destroy() end
+
+local world = Instance.new("Folder")
+world.Name = "CritterRushWorld"
+world.Parent = Workspace
+
+local remotes = ReplicatedStorage:FindFirstChild("CritterRushRemotes")
+if not remotes then
+    remotes = Instance.new("Folder")
+    remotes.Name = "CritterRushRemotes"
+    remotes.Parent = ReplicatedStorage
+end
+
+local throwRemote = remotes:FindFirstChild("ThrowFood") or Instance.new("RemoteEvent")
+throwRemote.Name = "ThrowFood"
+throwRemote.Parent = remotes
+
+local noticeRemote = remotes:FindFirstChild("Notice") or Instance.new("RemoteEvent")
+noticeRemote.Name = "Notice"
+noticeRemote.Parent = remotes
+
+local animals = {
+    {name="Meadow Bunny", color=Color3.fromRGB(255,190,215), reward=8, size=1.0, zone="Meadow"},
+    {name="Clover Frog", color=Color3.fromRGB(90,225,105), reward=12, size=1.0, zone="Meadow"},
+    {name="Copper Fox", color=Color3.fromRGB(245,130,55), reward=20, size=1.15, zone="Forest"},
+    {name="Moss Bear", color=Color3.fromRGB(145,100,65), reward=35, size=1.35, zone="Forest"},
+    {name="Skywing", color=Color3.fromRGB(90,185,255), reward=55, size=1.2, zone="Sky Grove"}
+}
+
+local animalPositions = {
+    Vector3.new(-12,3,38), Vector3.new(12,3,48),
+    Vector3.new(-12,3,115), Vector3.new(12,3,130),
+    Vector3.new(0,3,205)
+}
+
+local carrying, plots, lastThrow, playerStats = {}, {}, {}, {}
+local nextPlot = 0
+
+local function makePart(parent, name, size, cf, color, material, anchored, shape)
+    local p = Instance.new("Part")
+    p.Name = name
+    p.Size = size
+    p.CFrame = cf
+    p.Color = color
+    p.Material = material or Enum.Material.SmoothPlastic
+    p.Anchored = anchored ~= false
+    p.TopSurface = Enum.SurfaceType.Smooth
+    p.BottomSurface = Enum.SurfaceType.Smooth
+    if shape then p.Shape = shape end
+    p.Parent = parent
+    return p
+end
+
+local function billboard(adornee, text, width)
+    local gui = Instance.new("BillboardGui")
+    gui.Name = "WorldLabel"
+    gui.Size = UDim2.fromOffset(width or 170, 42)
+    gui.StudsOffset = Vector3.new(0, 2.8, 0)
+    gui.AlwaysOnTop = true
+    gui.Adornee = adornee
+    gui.Parent = adornee
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.fromScale(1,1)
+    label.BackgroundTransparency = 1
+    label.Text = text
+    label.TextScaled = true
+    label.Font = Enum.Font.GothamBlack
+    label.TextColor3 = Color3.new(1,1,1)
+    label.TextStrokeColor3 = Color3.fromRGB(35,45,35)
+    label.TextStrokeTransparency = 0.15
+    label.Parent = gui
+    return label
+end
+
+local function makeTree(position, scale)
+    local model = Instance.new("Model")
+    model.Name = "ChunkyTree"
+    model.Parent = world
+    makePart(model,"Trunk",Vector3.new(2*scale,6*scale,2*scale),
+        CFrame.new(position + Vector3.new(0,3*scale,0)),
+        Color3.fromRGB(125,75,40),Enum.Material.Wood,true)
+    for i=1,3 do
+        local y = 5 + i*1.5
+        local s = (5 - i*0.7)*scale
+        makePart(model,"LeafCanopy",Vector3.new(s,2.3*scale,s),
+            CFrame.new(position + Vector3.new(0,y*scale,0)),
+            i%2==0 and Color3.fromRGB(75,205,55) or Color3.fromRGB(105,230,65),
+            Enum.Material.Grass,true)
+    end
+end
+
+-- Bright blocky run with raised dirt banks, grass lips and themed zones.
+makePart(world,"BaseIsland",Vector3.new(100,4,310),
+    CFrame.new(0,-3,125),Color3.fromRGB(75,145,75),Enum.Material.Grass,true)
+makePart(world,"MeadowRunway",Vector3.new(48,1,285),
+    CFrame.new(0,-0.5,125),Color3.fromRGB(100,220,75),Enum.Material.Grass,true)
+for _, z in ipairs({-12,65,155,255}) do
+    local wallLength = z == -12 and 70 or 85
+    for _, x in ipairs({-27,27}) do
+        makePart(world,"DirtBank",Vector3.new(5,12,wallLength),
+            CFrame.new(x,5,z+wallLength/2),Color3.fromRGB(130,82,48),Enum.Material.Ground,true)
+        makePart(world,"BrightGrassCap",Vector3.new(6,1.5,wallLength),
+            CFrame.new(x,11.5,z+wallLength/2),Color3.fromRGB(70,225,45),Enum.Material.Grass,true)
+    end
+end
+
+-- Decorative stepping tiles and zone gates.
+for z=0,250,12 do
+    local color = z &lt; 85 and Color3.fromRGB(120,235,75)
+        or (z &lt; 175 and Color3.fromRGB(85,205,95) or Color3.fromRGB(100,190,235))
+    for x=-18,18,12 do
+        makePart(world,"PathTile",Vector3.new(9,0.18,9),
+            CFrame.new(x,-0.25,z),color,Enum.Material.SmoothPlastic,true)
+    end
+end
+
+local function zoneGate(z, title, color)
+    local gate = makePart(world,"ZoneGate",Vector3.new(46,1,2),
+        CFrame.new(0,0.15,z),color,Enum.Material.Neon,true)
+    billboard(gate,title,230)
+end
+zoneGate(82,"🌳  FOREST ZONE  🌳",Color3.fromRGB(75,190,70))
+zoneGate(177,"☁️  SKY GROVE  ☁️",Color3.fromRGB(90,190,255))
+
+for _, pos in ipairs({
+    Vector3.new(-21,0,18),Vector3.new(21,0,22),
+    Vector3.new(-21,0,60),Vector3.new(21,0,70),
+    Vector3.new(-21,0,110),Vector3.new(21,0,145),
+    Vector3.new(-21,0,190),Vector3.new(21,0,220)
+}) do makeTree(pos,1) end
+
+local spawn = Instance.new("SpawnLocation")
+spawn.Name = "CritterRushSpawn"
+spawn.Size = Vector3.new(12,1,12)
+spawn.CFrame = CFrame.new(0,1,0)
+spawn.Anchored = true
+spawn.Neutral = true
+spawn.Parent = world
+billboard(spawn,"CRITTER RUSH!",190)
+
+-- Food shop and training station.
+local shop = makePart(world,"FoodShop",Vector3.new(12,8,8),
+    CFrame.new(-15,4,8),Color3.fromRGB(255,95,180),Enum.Material.SmoothPlastic,true)
+billboard(shop,"FOOD SHOP",150)
+local shopPrompt = Instance.new("ProximityPrompt")
+shopPrompt.ActionText = "Upgrade food"
+shopPrompt.ObjectText = "Food Shop • 50 coins"
+shopPrompt.HoldDuration = 0.4
+shopPrompt.Parent = shop
+
+local gym = makePart(world,"TrainingMat",Vector3.new(12,1,10),
+    CFrame.new(15,0.2,8),Color3.fromRGB(80,170,255),Enum.Material.SmoothPlastic,true)
+billboard(gym,"TRAINING GYM",150)
+local dumbbell = makePart(world,"Dumbbell",Vector3.new(5,1,1.5),
+    CFrame.new(15,1.3,8),Color3.fromRGB(55,55,65),Enum.Material.Metal,true)
+for _, dx in ipairs({-2.2,2.2}) do
+    makePart(world,"WeightPlate",Vector3.new(1.2,3,3),
+        CFrame.new(15+dx,1.3,8),Color3.fromRGB(40,45,60),Enum.Material.Metal,true,Enum.PartType.Cylinder)
+end
+local gymPrompt = Instance.new("ProximityPrompt")
+gymPrompt.ActionText = "Train strength"
+gymPrompt.ObjectText = "Dumbbell • +1 strength"
+gymPrompt.HoldDuration = 1
+gymPrompt.Parent = gym
+
+local function makeAnimal(data, position)
+    local model = Instance.new("Model")
+    model.Name = data.name
+    model:SetAttribute("AnimalName",data.name)
+    model:SetAttribute("Reward",data.reward)
+    model.Parent = world
+    local s = data.size
+    local body = makePart(model,"Body",Vector3.new(3*s,2.2*s,3*s),
+        CFrame.new(position),data.color,Enum.Material.SmoothPlastic,true,Enum.PartType.Ball)
+    local head = makePart(model,"Head",Vector3.new(2*s,2*s,2*s),
+        CFrame.new(position+Vector3.new(0,1.5*s,-1.1*s)),data.color,
+        Enum.Material.SmoothPlastic,true,Enum.PartType.Ball)
+    model.PrimaryPart = body
+    for _, side in ipairs({-1,1}) do
+        makePart(model,"Eye",Vector3.new(.22,.22,.18),
+            CFrame.new(head.Position+Vector3.new(side*.42,.2,-.88)),
+            Color3.fromRGB(25,25,25),Enum.Material.SmoothPlastic,true,Enum.PartType.Ball)
+    end
+    billboard(head,data.name.."  •  "..data.reward.." coins",180)
+    return model, body
+end
+
+local function spawnCritter(index)
+    local data, pos = animals[index], animalPositions[index]
+    local model, body = makeAnimal(data,pos)
+    local prompt = Instance.new("ProximityPrompt")
+    prompt.ActionText = "Inspect"
+    prompt.ObjectText = data.name
+    prompt.HoldDuration = 0.25
+    prompt.MaxActivationDistance = 10
+    prompt.Parent = body
+    model:SetAttribute("Available",true)
+    return model
+end
+
+local liveAnimals = {}
+for i=1,#animals do liveAnimals[i]=spawnCritter(i) end
+
+local function updateNotice(player, message)
+    noticeRemote:FireClient(player,message)
+end
+
+local function deposit(player)
+    local data = carrying[player]
+    if not data then
+        updateNotice(player,"Throw food to catch a critter first!")
+        return
+    end
+    carrying[player] = nil
+    player:SetAttribute("CarryingCritter","")
+    local stats = player:FindFirstChild("leaderstats")
+    if stats then
+        stats.Coins.Value += data.reward
+        stats.Critters.Value += 1
+    end
+    local plot = plots[player]
+    if plot then
+        local count = (player:GetAttribute("DisplayCount") or 0) + 1
+        player:SetAttribute("DisplayCount",count)
+        local x = plot:GetAttribute("PlotX")
+        local slot = (count-1)%8
+        local display = makeAnimal(data,Vector3.new(x-10+(slot%4)*6,2.5,-48+math.floor(slot/4)*8))
+        display.Name = data.name.."_Display_"..count
+        display.Parent = plot
+        for _, item in ipairs(display:GetDescendants()) do
+            if item:IsA("BasePart") then item.Anchored=true end
+        end
+        for _, p in ipairs(display:GetDescendants()) do
+            if p:IsA("ProximityPrompt") then p:Destroy() end
+        end
+    end
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if hum then hum.WalkSpeed = 16 end
+    updateNotice(player,"+"..data.reward.." coins! "..data.name.." added to your collection.")
+end
+
+local function createPlot(player)
+    nextPlot += 1
+    local x = (nextPlot-1)*48
+    local folder = Instance.new("Folder")
+    folder.Name = player.Name.."_CritterPlot"
+    folder.Parent = world
+    folder:SetAttribute("PlotX",x)
+    plots[player] = folder
+    local base = makePart(folder,"PlotBase",Vector3.new(40,1,30),
+        CFrame.new(x,0,-52),Color3.fromRGB(75,135,245),Enum.Material.SmoothPlastic,true)
+    billboard(base,player.Name.."'S CRITTER GARDEN",220)
+    local pad = makePart(folder,"DepositPad",Vector3.new(12,1,10),
+        CFrame.new(x,1,-43),Color3.fromRGB(255,220,55),Enum.Material.Neon,true)
+    billboard(pad,"DEPOSIT CRITTER",170)
+    local prompt = Instance.new("ProximityPrompt")
+    prompt.ActionText = "Deposit"
+    prompt.ObjectText = "Your Critter Garden"
+    prompt.HoldDuration = 0.4
+    prompt.Parent = pad
+    prompt.Triggered:Connect(function(who)
+        if who == player then deposit(player) end
+    end)
+end
+
+shopPrompt.Triggered:Connect(function(player)
+    local stats = player:FindFirstChild("leaderstats")
+    if not stats then return end
+    local cost = 50 * (player:GetAttribute("FoodLevel") or 1)
+    if stats.Coins.Value &lt; cost then
+        updateNotice(player,"Need "..cost.." coins for the next food upgrade.")
+        return
+    end
+    stats.Coins.Value -= cost
+    player:SetAttribute("FoodLevel",(player:GetAttribute("FoodLevel") or 1)+1)
+    updateNotice(player,"Food upgraded! Throws are stronger.")
+end)
+
+gymPrompt.Triggered:Connect(function(player)
+    local now = os.clock()
+    if player:GetAttribute("LastGym") and now-player:GetAttribute("LastGym") &lt; 2 then return end
+    player:SetAttribute("LastGym",now)
+    player:SetAttribute("Strength",(player:GetAttribute("Strength") or 1)+1)
+    updateNotice(player,"Training complete! Strength: "..player:GetAttribute("Strength"))
+end)
+
+throwRemote.OnServerEvent:Connect(function(player)
+    local now = os.clock()
+    if lastThrow[player] and now-lastThrow[player] &lt; 1.1 then return end
+    lastThrow[player] = now
+    if carrying[player] then
+        updateNotice(player,"You already have a critter. Return to your plot!")
+        return
+    end
+    local char = player.Character
+    local rootPart = char and char:FindFirstChild("HumanoidRootPart")
+    if not rootPart then return end
+
+    local foodLevel = player:GetAttribute("FoodLevel") or 1
+    local strength = player:GetAttribute("Strength") or 1
+    local projectile = makePart(world,"ThrownFood",Vector3.new(1.2,1.2,1.2),
+        rootPart.CFrame*CFrame.new(0,0,-3),Color3.fromRGB(255,185,40),
+        Enum.Material.Neon,false,Enum.PartType.Ball)
+    projectile.CanCollide = false
+    projectile.AssemblyLinearVelocity = rootPart.CFrame.LookVector*(48+foodLevel*4+strength*2)+Vector3.new(0,7,0)
+    projectile:SetNetworkOwner(nil)
+    local hit = false
+    projectile.Touched:Connect(function(other)
+        if hit then return end
+        local model = other:FindFirstAncestorOfClass("Model")
+        if not model or not model:GetAttribute("AnimalName") then return end
+        if model:GetAttribute("Available") ~= true then return end
+        hit = true
+        local animalName = model:GetAttribute("AnimalName")
+        local data
+        for _, item in ipairs(animals) do
+            if item.name == animalName then data=item break end
+        end
+        if not data then return end
+        model:SetAttribute("Available",false)
+        carrying[player] = data
+        player:SetAttribute("CarryingCritter",data.name)
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        if hum then hum.WalkSpeed = 20 end
+        updateNotice(player,"Caught "..data.name.."! Run back to your plot and deposit it.")
+        model:Destroy()
+        projectile:Destroy()
+        for i,item in ipairs(animals) do
+            if item.name == data.name then
+                task.delay(10,function()
+                    if world.Parent then liveAnimals[i]=spawnCritter(i) end
+                end)
+                break
+            end
+        end
+    end)
+    Debris:AddItem(projectile,4)
+end)
+
+Players.PlayerAdded:Connect(function(player)
+    local stats = Instance.new("Folder")
+    stats.Name = "leaderstats"
+    stats.Parent = player
+    local coins = Instance.new("IntValue")
+    coins.Name = "Coins"
+    coins.Value = 100
+    coins.Parent = stats
+    local count = Instance.new("IntValue")
+    count.Name = "Critters"
+    count.Value = 0
+    count.Parent = stats
+    player:SetAttribute("FoodLevel",1)
+    player:SetAttribute("Strength",1)
+    player:SetAttribute("DisplayCount",0)
+    player:SetAttribute("CarryingCritter","")
+    createPlot(player)
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+    carrying[player],lastThrow[player] = nil,nil
+    if plots[player] then plots[player]:Destroy() end
+    plots[player] = nil
+end)
+
+-- Passive income from displayed critters.
+task.spawn(function()
+    while true do
+        task.wait(10)
+        for player,plot in pairs(plots) do
+            if player.Parent and plot.Parent then
+                local n = player:GetAttribute("DisplayCount") or 0
+                local stats = player:FindFirstChild("leaderstats")
+                if stats and n &gt; 0 then
+                    stats.Coins.Value += n
+                    updateNotice(player,"Your critter garden earned +"..n.." coins!")
+                end
+            end
+        end
+    end
+end)
+
+print("Critter Rush enhanced world loaded.")
+</ProtectedString></Properties></Item></Item><Item class="StarterPack"><Properties><string name="Name">StarterPack</string></Properties></Item><Item class="StarterGui"><Properties><string name="Name">StarterGui</string></Properties></Item><Item class="StarterPlayer"><Properties><string name="Name">StarterPlayer</string></Properties><Item class="StarterPlayerScripts"><Properties><string name="Name">StarterPlayerScripts</string></Properties><Item class="LocalScript"><Properties><string name="Name">CritterRushClient</string><ProtectedString name="Source">-- CRITTER RUSH MOBILE HUD
+-- StarterPlayer/StarterPlayerScripts/CritterRushClient
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local player = Players.LocalPlayer
+local remotes = ReplicatedStorage:WaitForChild("CritterRushRemotes")
+local throwRemote = remotes:WaitForChild("ThrowFood")
+local noticeRemote = remotes:WaitForChild("Notice")
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "CritterRushHUD"
+gui.ResetOnSpawn = false
+gui.Parent = player:WaitForChild("PlayerGui")
+
+local function makeLabel(name, text, size, pos, color)
+    local label = Instance.new("TextLabel")
+    label.Name = name
+    label.Size = size
+    label.Position = pos
+    label.BackgroundColor3 = color
+    label.BackgroundTransparency = 0.08
+    label.Text = text
+    label.TextColor3 = Color3.new(1,1,1)
+    label.TextScaled = true
+    label.Font = Enum.Font.GothamBlack
+    label.TextStrokeTransparency = 0.5
+    label.Parent = gui
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0,14)
+    corner.Parent = label
+    return label
+end
+
+local title = makeLabel("Title","🐾 CRITTER RUSH",UDim2.fromOffset(230,44),UDim2.new(0,16,0,16),Color3.fromRGB(35,105,55))
+local stats = makeLabel("Stats","🪙 100   🐾 0",UDim2.fromOffset(190,40),UDim2.new(0,16,0,68),Color3.fromRGB(35,75,135))
+local state = makeLabel("State","Catch a critter!",UDim2.fromOffset(250,38),UDim2.new(0.5,-125,0,16),Color3.fromRGB(45,55,75))
+local throw = Instance.new("TextButton")
+throw.Name = "ThrowFoodButton"
+throw.Size = UDim2.fromOffset(160,64)
+throw.Position = UDim2.new(1,-178,1,-100)
+throw.BackgroundColor3 = Color3.fromRGB(255,155,35)
+throw.Text = "🍎 THROW FOOD"
+throw.TextColor3 = Color3.new(1,1,1)
+throw.TextScaled = true
+throw.Font = Enum.Font.GothamBlack
+throw.Parent = gui
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0,18)
+corner.Parent = throw
+local stroke = Instance.new("UIStroke")
+stroke.Thickness = 3
+stroke.Color = Color3.fromRGB(255,235,130)
+stroke.Parent = throw
+
+throw.Activated:Connect(function()
+    throwRemote:FireServer()
+end)
+
+local function refresh()
+    local statsFolder = player:FindFirstChild("leaderstats")
+    if statsFolder then
+        local coins = statsFolder:FindFirstChild("Coins")
+        local critters = statsFolder:FindFirstChild("Critters")
+        if coins and critters then
+            stats.Text = "🪙 "..coins.Value.."     🐾 "..critters.Value
+        end
+    end
+    local carrying = player:GetAttribute("CarryingCritter")
+    if carrying and carrying ~= "" then
+        state.Text = "Carrying: "..carrying.." • Return to your plot!"
+    else
+        state.Text = "Aim at an animal and throw food!"
+    end
+end
+
+task.spawn(function()
+    local folder = player:WaitForChild("leaderstats")
+    folder:WaitForChild("Coins").Changed:Connect(refresh)
+    folder:WaitForChild("Critters").Changed:Connect(refresh)
+    player:GetAttributeChangedSignal("CarryingCritter"):Connect(refresh)
+    refresh()
+end)
+
+noticeRemote.OnClientEvent:Connect(function(message)
+    state.Text = tostring(message)
+    task.delay(3.5,refresh)
+end)
+</ProtectedString></Properties></Item></Item></Item>
+</roblox>

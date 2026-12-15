@@ -1,0 +1,570 @@
+<?xml version='1.0' encoding='utf-8'?>
+<roblox version="4">
+  <Meta name="ExplicitAutoJoints">true</Meta>
+  <External>null</External>
+  <External>nil</External>
+<Item class="Workspace"><Properties><string name="Name">Workspace</string></Properties></Item><Item class="Lighting"><Properties><string name="Name">Lighting</string></Properties></Item><Item class="Players"><Properties><string name="Name">Players</string></Properties></Item><Item class="ReplicatedStorage"><Properties><string name="Name">ReplicatedStorage</string></Properties></Item><Item class="ServerScriptService"><Properties><string name="Name">ServerScriptService</string></Properties><Item class="Script"><Properties><string name="Name">CritterRushServer</string><ProtectedString name="Source">-- CRITTER RUSH: full gameplay prototype
+-- Original simulator inspired by the broad throw/train/collect/upgrade loop.
+-- Server-authoritative catches, income, training, and purchases.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+
+local old = Workspace:FindFirstChild("CritterRushWorld")
+if old then old:Destroy() end
+local world = Instance.new("Folder")
+world.Name = "CritterRushWorld"
+world.Parent = Workspace
+
+local remotes = ReplicatedStorage:FindFirstChild("CritterRushRemotes")
+if remotes then remotes:Destroy() end
+remotes = Instance.new("Folder")
+remotes.Name = "CritterRushRemotes"
+remotes.Parent = ReplicatedStorage
+
+local action = Instance.new("RemoteEvent")
+action.Name = "Action"
+action.Parent = remotes
+local message = Instance.new("RemoteEvent")
+message.Name = "Message"
+message.Parent = remotes
+local stateEvent = Instance.new("RemoteEvent")
+stateEvent.Name = "State"
+stateEvent.Parent = remotes
+
+local foods = {
+    {name="Carrot", price=0, tier=1, luck=1, color=Color3.fromRGB(255,130,35)},
+    {name="Apple", price=30, tier=2, luck=1.25, color=Color3.fromRGB(235,65,65)},
+    {name="Banana", price=150, tier=3, luck=1.6, color=Color3.fromRGB(255,220,55)},
+    {name="Berry Pie", price=900, tier=4, luck=2.2, color=Color3.fromRGB(175,85,220)},
+    {name="Golden Melon", price=4500, tier=5, luck=3.2, color=Color3.fromRGB(90,225,135)}
+}
+
+local zones = {
+    {name="Meadow", min=0, max=75, color=Color3.fromRGB(95,220,85), emoji="🌼"},
+    {name="Whispering Forest", min=75, max=150, color=Color3.fromRGB(65,180,100), emoji="🌳"},
+    {name="Sunstone Savanna", min=150, max=225, color=Color3.fromRGB(235,185,75), emoji="☀️"},
+    {name="Frostfall Peaks", min=225, max=9999, color=Color3.fromRGB(125,210,245), emoji="❄️"}
+}
+
+local critters = {
+    {name="Meadow Bunny", zone=1, rarity="Common", income=2, color=Color3.fromRGB(255,190,215), shape="Bunny"},
+    {name="Clover Frog", zone=1, rarity="Common", income=3, color=Color3.fromRGB(85,220,100), shape="Frog"},
+    {name="Puddle Duck", zone=1, rarity="Uncommon", income=5, color=Color3.fromRGB(255,220,75), shape="Duck"},
+    {name="Copper Fox", zone=2, rarity="Uncommon", income=9, color=Color3.fromRGB(240,125,50), shape="Fox"},
+    {name="Moss Deer", zone=2, rarity="Rare", income=15, color=Color3.fromRGB(155,120,75), shape="Deer"},
+    {name="Fern Bear", zone=2, rarity="Rare", income=22, color=Color3.fromRGB(135,90,60), shape="Bear"},
+    {name="Dune Meerkat", zone=3, rarity="Rare", income=35, color=Color3.fromRGB(220,175,100), shape="Meerkat"},
+    {name="Sunmane Lion", zone=3, rarity="Epic", income=60, color=Color3.fromRGB(245,175,55), shape="Lion"},
+    {name="Glacier Owl", zone=4, rarity="Epic", income=100, color=Color3.fromRGB(170,225,255), shape="Owl"},
+    {name="Aurora Wolf", zone=4, rarity="Legendary", income=180, color=Color3.fromRGB(130,155,255), shape="Wolf"}
+}
+
+local playerData, plots, lastThrow = {}, {}, {}
+local plotSlots = {-78,-39,0,39,78}
+local function part(parent,name,size,cf,color,material,anchored,shape)
+    local p=Instance.new("Part")
+    p.Name=name; p.Size=size; p.CFrame=cf; p.Color=color
+    p.Material=material or Enum.Material.SmoothPlastic
+    p.Anchored=anchored ~= false
+    p.TopSurface=Enum.SurfaceType.Smooth; p.BottomSurface=Enum.SurfaceType.Smooth
+    if shape then p.Shape=shape end
+    p.Parent=parent
+    return p
+end
+local function label(adornee,txt,w,h)
+    local gui=Instance.new("BillboardGui")
+    gui.Size=UDim2.fromOffset(w or 180,h or 42)
+    gui.StudsOffset=Vector3.new(0,3,0); gui.AlwaysOnTop=true
+    gui.Adornee=adornee; gui.Parent=adornee
+    local t=Instance.new("TextLabel")
+    t.Size=UDim2.fromScale(1,1); t.BackgroundTransparency=1
+    t.Text=txt; t.TextScaled=true; t.Font=Enum.Font.GothamBlack
+    t.TextColor3=Color3.new(1,1,1); t.TextStrokeTransparency=.15
+    t.Parent=gui
+    return gui
+end
+local function notify(player,text)
+    message:FireClient(player,tostring(text))
+end
+local function statsOf(player)
+    return player:FindFirstChild("leaderstats")
+end
+local function sendState(player)
+    local d=playerData[player]; local stats=statsOf(player)
+    if not d or not stats then return end
+    stateEvent:FireClient(player,{
+        coins=stats.Coins.Value, power=d.power, level=d.level, xp=d.xp,
+        food=foods[d.food].name, foodIndex=d.food,
+        bag=#d.bag, placed=#d.placed, income=d.income,
+        zone=d.zoneName
+    })
+end
+
+-- Build the long blocky canyon, colored landing regions and landmark scenery.
+part(world,"IslandFoundation",Vector3.new(125,5,360),CFrame.new(0,-4,155),
+    Color3.fromRGB(105,145,90),Enum.Material.Grass,true)
+part(world,"ThrowRunway",Vector3.new(58,1,330),CFrame.new(0,-1,155),
+    Color3.fromRGB(105,220,90),Enum.Material.Grass,true)
+for _,side in ipairs({-1,1}) do
+    part(world,"CanyonWall",Vector3.new(5,18,330),CFrame.new(side*32,7,155),
+        Color3.fromRGB(135,85,52),Enum.Material.Ground,true)
+    part(world,"GrassWallTop",Vector3.new(6,1.5,330),CFrame.new(side*32,16.5,155),
+        Color3.fromRGB(75,225,55),Enum.Material.Grass,true)
+end
+for z=0,310,10 do
+    local zoneIndex = z&lt;75 and 1 or z&lt;150 and 2 or z&lt;225 and 3 or 4
+    local col = zones[zoneIndex].color
+    for x=-22,22,11 do
+        local tileColor = ((z/10 + (x+22)/11)%2==0) and col or Color3.fromRGB(80,105,95)
+        part(world,"RunwayTile",Vector3.new(10.5,.16,9.5),CFrame.new(x,-.38,z),
+            tileColor,Enum.Material.SmoothPlastic,true)
+    end
+end
+for i,z in ipairs({75,150,225}) do
+    local gate=part(world,"ZoneArch",Vector3.new(56,1,2),CFrame.new(0,1,z),
+        zones[i+1].color,Enum.Material.Neon,true)
+    label(gate,zones[i+1].emoji.."  "..zones[i+1].name.."  "..zones[i+1].emoji,260,48)
+end
+local function tree(x,z,s)
+    local m=Instance.new("Model"); m.Name="ChunkyTree"; m.Parent=world
+    part(m,"Trunk",Vector3.new(2*s,6*s,2*s),CFrame.new(x,3*s,z),
+        Color3.fromRGB(120,75,42),Enum.Material.Wood,true)
+    for i=1,3 do
+        part(m,"Canopy",Vector3.new((6-i)*s,2*s,(6-i)*s),
+            CFrame.new(x,(5+i*1.5)*s,z),
+            i%2==0 and Color3.fromRGB(70,195,55) or Color3.fromRGB(105,225,65),
+            Enum.Material.Grass,true)
+    end
+end
+for _,p in ipairs({{-25,15},{25,25},{-25,55},{25,65},{-25,105},{25,130},
+    {-25,180},{25,195},{-25,245},{25,270}}) do tree(p[1],p[2],1) end
+
+local spawn=Instance.new("SpawnLocation")
+spawn.Name="CritterRushSpawn"; spawn.Size=Vector3.new(12,1,12)
+spawn.CFrame=CFrame.new(0,1,-5); spawn.Anchored=true; spawn.Neutral=true
+spawn.Parent=world
+label(spawn,"CRITTER RUSH • THROW ZONE",230,44)
+
+-- Launch deck and decorative food crate.
+local deck=part(world,"LaunchDeck",Vector3.new(26,1,18),CFrame.new(0,.1,12),
+    Color3.fromRGB(255,190,65),Enum.Material.WoodPlanks,true)
+label(deck,"AIM • CHARGE • THROW!",220,44)
+local crate=part(world,"FoodCrate",Vector3.new(5,4,4),CFrame.new(-18,2,8),
+    Color3.fromRGB(180,115,55),Enum.Material.Wood,true)
+label(crate,"FOOD MARKET",150,38)
+
+-- Food shop and training area near spawn.
+local shop=part(world,"FoodShop",Vector3.new(12,7,8),CFrame.new(-22,3.5,-10),
+    Color3.fromRGB(245,95,170),Enum.Material.SmoothPlastic,true)
+label(shop,"FOOD SHOP",150,40)
+local shopPrompt=Instance.new("ProximityPrompt")
+shopPrompt.ActionText="Open shop"; shopPrompt.ObjectText="Food Market"
+shopPrompt.HoldDuration=.2; shopPrompt.Parent=shop
+shopPrompt.Triggered:Connect(function(p) message:FireClient(p,"OPEN_SHOP") end)
+
+local bar=part(world,"PullUpBar",Vector3.new(12,1,1),CFrame.new(22,8,-8),
+    Color3.fromRGB(70,80,100),Enum.Material.Metal,true)
+part(world,"BarPost",Vector3.new(1,8,1),CFrame.new(17,4,-8),Color3.fromRGB(75,85,100),Enum.Material.Metal,true)
+part(world,"BarPost",Vector3.new(1,8,1),CFrame.new(27,4,-8),Color3.fromRGB(75,85,100),Enum.Material.Metal,true)
+label(bar,"TRAINING • PULL-UPS",190,42)
+local trainPrompt=Instance.new("ProximityPrompt")
+trainPrompt.ActionText="Do pull-ups"; trainPrompt.ObjectText="Training Bar"
+trainPrompt.HoldDuration=1; trainPrompt.Parent=bar
+trainPrompt.Triggered:Connect(function(p) message:FireClient(p,"OPEN_TRAIN") end)
+
+-- Animal model builder: custom simple blocky critters with faces and ears.
+local function makeCritterModel(data,position,parent,scale)
+    scale=scale or 1
+    local m=Instance.new("Model"); m.Name=data.name; m.Parent=parent
+    local body=part(m,"Body",Vector3.new(3*scale,2*scale,3*scale),
+        CFrame.new(position),data.color,Enum.Material.SmoothPlastic,true,Enum.PartType.Ball)
+    local head=part(m,"Head",Vector3.new(2*scale,2*scale,2*scale),
+        CFrame.new(position+Vector3.new(0,1.25*scale,-1.05*scale)),
+        data.color,Enum.Material.SmoothPlastic,true,Enum.PartType.Ball)
+    for _,side in ipairs({-1,1}) do
+        part(m,"Eye",Vector3.new(.22,.25,.15),
+            CFrame.new(head.Position+Vector3.new(side*.42*scale,.2*scale,-.9*scale)),
+            Color3.fromRGB(25,25,30),Enum.Material.SmoothPlastic,true,Enum.PartType.Ball)
+    end
+    local shape=data.shape
+    if shape=="Bunny" or shape=="Fox" or shape=="Wolf" then
+        for _,side in ipairs({-1,1}) do
+            part(m,"Ear",Vector3.new(.55*scale,1.5*scale,.55*scale),
+                CFrame.new(head.Position+Vector3.new(side*.55*scale,1.1*scale,0)),
+                data.color,Enum.Material.SmoothPlastic,true,Enum.PartType.Ball)
+        end
+    elseif shape=="Bear" or shape=="Owl" then
+        for _,side in ipairs({-1,1}) do
+            part(m,"Ear",Vector3.new(.7*scale,.7*scale,.7*scale),
+                CFrame.new(head.Position+Vector3.new(side*.75*scale,.65*scale,0)),
+                data.color,Enum.Material.SmoothPlastic,true,Enum.PartType.Ball)
+        end
+    end
+    m.PrimaryPart=body
+    return m
+end
+
+local function chooseCritter(zoneIndex,foodIndex)
+    local pool={}
+    for _,a in ipairs(critters) do
+        if a.zone&lt;=zoneIndex then
+            local weight=1
+            if a.zone==zoneIndex then weight=4+foodIndex*2 end
+            if a.rarity=="Legendary" then weight=math.max(1,foodIndex) end
+            for n=1,weight do table.insert(pool,a) end
+        end
+    end
+    return pool[math.random(1,#pool)]
+end
+
+local function createPlot(player)
+    local slot=((#Players:GetPlayers()-1)%#plotSlots)+1
+    local x=plotSlots[slot]
+    local folder=Instance.new("Folder"); folder.Name=player.Name.."_Garden"; folder.Parent=world
+    plots[player]=folder
+    local base=part(folder,"GardenBase",Vector3.new(32,1,28),CFrame.new(x,0,-42),
+        Color3.fromRGB(70,130,230),Enum.Material.SmoothPlastic,true)
+    label(base,player.DisplayName.."'S CRITTER GARDEN",220,42)
+    for _,dx in ipairs({-16,16}) do
+        part(folder,"Fence",Vector3.new(1,4,28),CFrame.new(x+dx,2,-42),
+            Color3.fromRGB(145,95,55),Enum.Material.Wood,true)
+    end
+    for _,dz in ipairs({-56,-28}) do
+        part(folder,"Fence",Vector3.new(32,4,1),CFrame.new(x,2,dz),
+            Color3.fromRGB(145,95,55),Enum.Material.Wood,true)
+    end
+    local deposit=part(folder,"DepositPad",Vector3.new(9,1,8),CFrame.new(x,1,-39),
+        Color3.fromRGB(255,220,65),Enum.Material.Neon,true)
+    label(deposit,"PLACE CRITTERS",170,38)
+    local prompt=Instance.new("ProximityPrompt")
+    prompt.ActionText="Place critters"; prompt.ObjectText="Your Garden"
+    prompt.HoldDuration=.3; prompt.Parent=deposit
+    prompt.Triggered:Connect(function(who)
+        if who~=player then return end
+        local d=playerData[player]
+        if not d or #d.bag==0 then notify(player,"Your bag is empty. Catch an animal first!"); return end
+        local data=table.remove(d.bag,1)
+        table.insert(d.placed,data)
+        d.income += data.income
+        local index=#d.placed
+        local display=makeCritterModel(data,Vector3.new(x-9+((index-1)%4)*6,2.2,-49-math.floor((index-1)/4)*6),folder,.72)
+        display.Name="Garden_"..data.name.."_"..index
+        label(display.PrimaryPart,data.name.." • $"..data.income.."/s",150,34)
+        notify(player,data.name.." placed! It earns $"..data.income.." every second.")
+        sendState(player)
+    end)
+end
+
+local function addXP(player,amount)
+    local d=playerData[player]; if not d then return end
+    d.xp += amount
+    while d.xp &gt;= d.level*20 do
+        d.xp -= d.level*20
+        d.level += 1
+        d.power += 5
+        notify(player,"LEVEL UP! Throw Power +5.")
+    end
+    sendState(player)
+end
+
+local function doThrow(player,score)
+    local d=playerData[player]
+    if not d then return end
+    if #d.bag&gt;=5 then notify(player,"Your backpack is full. Place or sell an animal first."); return end
+    local now=os.clock()
+    if lastThrow[player] and now-lastThrow[player]&lt;2 then return end
+    lastThrow[player]=now
+    score=math.clamp(tonumber(score) or 1,1,20)
+    local food=foods[d.food]
+    local distance=(22+d.power*1.5)*(0.55+score/25)
+    local landing=math.clamp(distance,20,300)
+    local zoneIndex=landing&lt;75 and 1 or landing&lt;150 and 2 or landing&lt;225 and 3 or 4
+    local data=chooseCritter(zoneIndex,d.food)
+    local start=Vector3.new(0,2,18)
+    local finish=Vector3.new(0,2,18+landing)
+    local snack=part(world,"FlyingFood",Vector3.new(1.5,1.5,1.5),
+        CFrame.new(start),food.color,Enum.Material.Neon,true,Enum.PartType.Ball)
+    snack.CanCollide=false
+    local tween=TweenService:Create(snack,TweenInfo.new(2.1,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),
+        {CFrame=CFrame.new(finish)})
+    message:FireClient(player,"THROW|"..zones[zoneIndex].name.."|"..math.floor(landing))
+    tween:Play()
+    tween.Completed:Wait()
+    if snack.Parent then snack:Destroy() end
+    local critterModel=makeCritterModel(data,finish+Vector3.new(0,1,0),world,1)
+    label(critterModel.PrimaryPart,data.name.." • "..data.rarity,180,40)
+    notify(player,"REVEAL|"..data.name.."|"..data.rarity.."|"..data.income.."|"..zones[zoneIndex].name)
+    task.wait(2.5)
+    if critterModel.Parent then critterModel:Destroy() end
+    table.insert(d.bag,data)
+    notify(player,"CAUGHT|"..data.name.."|"..data.rarity)
+    sendState(player)
+end
+
+action.OnServerEvent:Connect(function(player,kind,value)
+    local d=playerData[player]
+    if not d then return end
+    if kind=="Throw" then
+        doThrow(player,value)
+    elseif kind=="BuyFood" then
+        local index=math.clamp(tonumber(value) or 1,1,#foods)
+        local item=foods[index]; local stats=statsOf(player)
+        if not stats then return end
+        if index&lt;=d.food then d.food=index; notify(player,item.name.." equipped."); sendState(player); return end
+        if stats.Coins.Value&lt;item.price then notify(player,"Not enough coins for "..item.name.."."); return end
+        stats.Coins.Value-=item.price; d.food=index
+        notify(player,"New food equipped: "..item.name.."!")
+        sendState(player)
+    elseif kind=="Train" then
+        addXP(player,math.max(2,d.level+2))
+        notify(player,"Training complete! Keep going to raise Throw Power.")
+    elseif kind=="SellBag" then
+        if #d.bag==0 then notify(player,"Your backpack is empty."); return end
+        local total=0
+        for _,a in ipairs(d.bag) do total+=a.income*10 end
+        d.bag={}; statsOf(player).Coins.Value+=total
+        notify(player,"Sold backpack animals for $"..total..".")
+        sendState(player)
+    elseif kind=="OpenAnimals" then
+        local names={}
+        for _,a in ipairs(d.bag) do table.insert(names,a.name) end
+        message:FireClient(player,"BAG|"..table.concat(names,", ").."|"..#d.placed)
+    elseif kind=="OpenIndex" then
+        local names={}
+        for _,a in ipairs(critters) do table.insert(names,a.name.." ["..zones[a.zone].name.."]") end
+        message:FireClient(player,"INDEX|"..table.concat(names," • "))
+    end
+end)
+
+Players.PlayerAdded:Connect(function(player)
+    local stats=Instance.new("Folder"); stats.Name="leaderstats"; stats.Parent=player
+    local coins=Instance.new("IntValue"); coins.Name="Coins"; coins.Value=100; coins.Parent=stats
+    local pets=Instance.new("IntValue"); pets.Name="Critters"; pets.Value=0; pets.Parent=stats
+    playerData[player]={bag={},placed={},income=0,power=12,level=1,xp=0,food=1,zoneName="Meadow"}
+    createPlot(player)
+    coins.Changed:Connect(function() sendState(player) end)
+    sendState(player)
+end)
+Players.PlayerRemoving:Connect(function(player)
+    playerData[player]=nil; lastThrow[player]=nil
+    if plots[player] then plots[player]:Destroy() end
+    plots[player]=nil
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(1)
+        for player,d in pairs(playerData) do
+            if player.Parent and d.income&gt;0 then
+                local stats=statsOf(player)
+                if stats then
+                    stats.Coins.Value+=d.income
+                    stats.Critters.Value=#d.placed
+                end
+            end
+        end
+    end
+end)
+
+print("Critter Rush systems ready.")
+</ProtectedString></Properties></Item></Item><Item class="StarterGui"><Properties><string name="Name">StarterGui</string></Properties></Item><Item class="StarterPack"><Properties><string name="Name">StarterPack</string></Properties></Item><Item class="StarterPlayer"><Properties><string name="Name">StarterPlayer</string></Properties><Item class="StarterPlayerScripts"><Properties><string name="Name">StarterPlayerScripts</string></Properties><Item class="LocalScript"><Properties><string name="Name">CritterRushClient</string><ProtectedString name="Source">-- CRITTER RUSH: responsive mobile-first HUD and menus
+local Players=game:GetService("Players")
+local ReplicatedStorage=game:GetService("ReplicatedStorage")
+local player=Players.LocalPlayer
+local remotes=ReplicatedStorage:WaitForChild("CritterRushRemotes")
+local action=remotes:WaitForChild("Action")
+local message=remotes:WaitForChild("Message")
+local stateEvent=remotes:WaitForChild("State")
+
+local gui=Instance.new("ScreenGui")
+gui.Name="CritterRushHUD"; gui.ResetOnSpawn=false; gui.IgnoreGuiInset=false
+gui.Parent=player:WaitForChild("PlayerGui")
+
+local palette={
+    dark=Color3.fromRGB(27,43,58), green=Color3.fromRGB(63,177,91),
+    blue=Color3.fromRGB(60,125,220), gold=Color3.fromRGB(255,185,55),
+    pink=Color3.fromRGB(226,90,160), white=Color3.fromRGB(250,250,250)
+}
+local function round(obj,r)
+    local c=Instance.new("UICorner"); c.CornerRadius=UDim.new(0,r or 12); c.Parent=obj
+end
+local function stroke(obj,color,thick)
+    local s=Instance.new("UIStroke"); s.Color=color or Color3.fromRGB(255,255,255)
+    s.Thickness=thick or 2; s.Parent=obj
+end
+local function text(parent,name,txt,size,pos,bg,fg)
+    local t=Instance.new("TextLabel"); t.Name=name; t.Text=txt
+    t.Size=size; t.Position=pos; t.BackgroundColor3=bg or palette.dark
+    t.TextColor3=fg or palette.white; t.TextScaled=true
+    t.Font=Enum.Font.GothamBlack; t.Parent=parent; round(t,12)
+    return t
+end
+local function button(parent,name,txt,size,pos,bg)
+    local b=Instance.new("TextButton"); b.Name=name; b.Text=txt
+    b.Size=size; b.Position=pos; b.BackgroundColor3=bg or palette.blue
+    b.TextColor3=palette.white; b.TextScaled=true
+    b.Font=Enum.Font.GothamBlack; b.AutoButtonColor=true
+    b.Parent=parent; round(b,12); stroke(b,Color3.fromRGB(255,255,255),1.5)
+    return b
+end
+
+local top=text(gui,"Title","🐾 CRITTER RUSH",UDim2.fromOffset(220,42),UDim2.new(0,12,0,10),palette.green)
+local stats=text(gui,"Stats","🪙 100   💪 12   🐾 0",UDim2.fromOffset(220,38),UDim2.new(0,12,0,58),palette.dark)
+local zone=text(gui,"Zone","🌼 MEADOW",UDim2.fromOffset(170,34),UDim2.new(.5,-85,0,12),palette.blue)
+local hint=text(gui,"Hint","Walk to the launch deck and throw food!",UDim2.new(.62,0,0,36),UDim2.new(.19,0,0,54),palette.dark)
+local levelLabel=text(gui,"Level","LV 1  •  XP 0",UDim2.fromOffset(180,32),UDim2.new(0,12,1,-104),palette.blue)
+
+local menuButtons={}
+local function sideButton(name,caption,y,color)
+    local b=button(gui,name,caption,UDim2.fromOffset(104,42),UDim2.new(0,12,0,y),color)
+    return b
+end
+local indexBtn=sideButton("IndexButton","📖 INDEX",112,palette.blue)
+local shopBtn=sideButton("ShopButton","🛒 FOOD",160,palette.pink)
+local animalsBtn=button(gui,"AnimalsButton","🐾 ANIMALS",UDim2.fromOffset(116,44),UDim2.new(1,-128,0,112),palette.green)
+
+local throwBtn=button(gui,"ThrowButton","🍎 THROW FOOD",UDim2.fromOffset(190,64),UDim2.new(.5,-95,1,-88),palette.gold)
+local meter=text(gui,"Meter","POWER METER  •  TAP STOP",UDim2.fromOffset(230,40),UDim2.new(.5,-115,1,-162),palette.dark)
+meter.Visible=false
+local stopBtn=button(gui,"StopButton","STOP!",UDim2.fromOffset(150,54),UDim2.new(.5,-75,1,-220),palette.pink)
+stopBtn.Visible=false
+
+local panel=Instance.new("Frame"); panel.Name="MenuPanel"
+panel.Size=UDim2.new(.84,0,.62,0); panel.Position=UDim2.new(.08,0,.2,0)
+panel.BackgroundColor3=Color3.fromRGB(29,45,61); panel.Visible=false
+panel.Parent=gui; round(panel,18); stroke(panel,palette.gold,3)
+local panelTitle=text(panel,"PanelTitle","CRITTER RUSH",UDim2.new(1,-58,0,48),UDim2.new(0,10,0,8),palette.green)
+local close=button(panel,"Close","✕",UDim2.fromOffset(42,42),UDim2.new(1,-50,0,10),Color3.fromRGB(190,65,65))
+local content=Instance.new("ScrollingFrame"); content.Name="Content"
+content.Size=UDim2.new(1,-20,1,-70); content.Position=UDim2.new(0,10,0,62)
+content.BackgroundTransparency=1; content.BorderSizePixel=0
+content.ScrollBarThickness=6; content.CanvasSize=UDim2.new(0,0,0,0)
+content.Parent=panel
+local layout=Instance.new("UIListLayout"); layout.Padding=UDim.new(0,7)
+layout.SortOrder=Enum.SortOrder.LayoutOrder; layout.Parent=content
+layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+    content.CanvasSize=UDim2.new(0,0,0,layout.AbsoluteContentSize.Y+12)
+end)
+
+local function clearContent()
+    for _,v in ipairs(content:GetChildren()) do if v:IsA("GuiObject") then v:Destroy() end end
+end
+local function openPanel(titleText)
+    clearContent(); panelTitle.Text=titleText; panel.Visible=true
+end
+close.Activated:Connect(function() panel.Visible=false end)
+local foods={
+    {name="Carrot",price="FREE",desc="Starter food"},
+    {name="Apple",price="$30",desc="A little more luck"},
+    {name="Banana",price="$150",desc="Better discoveries"},
+    {name="Berry Pie",price="$900",desc="Rare critters"},
+    {name="Golden Melon",price="$4,500",desc="Premium in-game bait"}
+}
+local function showShop()
+    openPanel("🥕 FOOD MARKET")
+    for i,f in ipairs(foods) do
+        local b=button(content,"Food"..i,f.name.."   •   "..f.price.."   •   EQUIP",
+            UDim2.new(1,-8,0,54),UDim2.new(0,0,0,0),i==1 and palette.green or palette.pink)
+        b.Activated:Connect(function() action:FireServer("BuyFood",i) end)
+        local d=text(content,"FoodDesc"..i,f.desc,UDim2.new(1,-8,0,26),UDim2.new(0,0,0,0),Color3.fromRGB(48,67,83))
+    end
+end
+local function showIndex()
+    openPanel("📖 CRITTER INDEX")
+    local names={"Meadow Bunny • Meadow","Clover Frog • Meadow","Puddle Duck • Meadow",
+        "Copper Fox • Whispering Forest","Moss Deer • Whispering Forest","Fern Bear • Whispering Forest",
+        "Dune Meerkat • Sunstone Savanna","Sunmane Lion • Sunstone Savanna",
+        "Glacier Owl • Frostfall Peaks","Aurora Wolf • Frostfall Peaks"}
+    for _,n in ipairs(names) do
+        text(content,"IndexItem","🔒  "..n,UDim2.new(1,-8,0,42),UDim2.new(0,0,0,0),Color3.fromRGB(49,72,91))
+    end
+end
+local function showAnimals(bagText,placedCount)
+    openPanel("🐾 MY ANIMALS")
+    text(content,"BagInfo","BACKPACK ("..tostring(bagText or "empty")..")",UDim2.new(1,-8,0,54),UDim2.new(0,0,0,0),palette.blue)
+    local sell=button(content,"SellBag","SELL BACKPACK ANIMALS",UDim2.new(1,-8,0,52),UDim2.new(0,0,0,0),Color3.fromRGB(190,75,70))
+    sell.Activated:Connect(function() action:FireServer("SellBag") end)
+    text(content,"PlacedInfo","GARDEN: "..tostring(placedCount or 0).." placed critters. They earn coins every second.",UDim2.new(1,-8,0,66),UDim2.new(0,0,0,0),palette.green)
+end
+indexBtn.Activated:Connect(showIndex)
+shopBtn.Activated:Connect(showShop)
+animalsBtn.Activated:Connect(function() action:FireServer("OpenAnimals") end)
+
+local meterRunning=false
+local meterStart=0
+local function beginMeter()
+    if meterRunning then return end
+    meterRunning=true; meter.Visible=true; stopBtn.Visible=true; throwBtn.Visible=false
+    meterStart=os.clock()
+    task.spawn(function()
+        while meterRunning do
+            local v=(math.sin((os.clock()-meterStart)*4)+1)/2
+            meter.Text="POWER  "..math.floor(1+v*19).." / 20"
+            task.wait(.04)
+        end
+    end)
+end
+throwBtn.Activated:Connect(beginMeter)
+stopBtn.Activated:Connect(function()
+    if not meterRunning then return end
+    local v=(math.sin((os.clock()-meterStart)*4)+1)/2
+    local score=math.clamp(math.floor(1+v*19),1,20)
+    meterRunning=false; meter.Visible=false; stopBtn.Visible=false; throwBtn.Visible=true
+    action:FireServer("Throw",score)
+    hint.Text="Food launched! Watch where it lands..."
+end)
+
+local function trainPanel()
+    openPanel("💪 TRAINING")
+    text(content,"TrainText","Pull-ups build Throw Power and unlock farther zones.",UDim2.new(1,-8,0,60),UDim2.new(0,0,0,0),palette.blue)
+    local b=button(content,"TrainNow","DO A SET  •  EARN XP",UDim2.new(1,-8,0,58),UDim2.new(0,0,0,0),palette.green)
+    b.Activated:Connect(function() action:FireServer("Train") end)
+end
+
+message.OnClientEvent:Connect(function(msg)
+    msg=tostring(msg)
+    local bits=string.split(msg,"|")
+    if msg=="OPEN_SHOP" then
+        showShop()
+    elseif msg=="OPEN_TRAIN" then
+        trainPanel()
+    elseif bits[1]=="REVEAL" then
+        local name,rarity,income,zoneName=bits[2],bits[3],bits[4],bits[5]
+        hint.Text="✨ "..(name or "New critter").." • "..(rarity or "").." • $"..(income or "0").."/s"
+        zone.Text="DISCOVERY: "..(zoneName or "NEW ZONE")
+    elseif bits[1]=="BAG" then
+        showAnimals(bits[2] ~= "" and bits[2] or "empty",bits[3] or "0")
+    elseif bits[1]=="INDEX" then
+        showIndex()
+    elseif bits[1]=="THROW" then
+        local z,dist=bits[2],bits[3]
+        zone.Text="FLYING TO "..string.upper(z or "ZONE")
+        hint.Text="Distance: "..(dist or "?").." studs"
+    elseif bits[1]=="CAUGHT" then
+        hint.Text="🐾 "..(bits[2] or "Critter").." added to your backpack!"
+    else
+        hint.Text=msg
+    end
+end)
+stateEvent.OnClientEvent:Connect(function(s)
+    stats.Text="🪙 "..tostring(s.coins).."   💪 "..tostring(s.power).."   🐾 "..tostring(s.placed)
+    levelLabel.Text="LV "..tostring(s.level).."  •  XP "..tostring(s.xp)
+    zone.Text=string.upper(tostring(s.zone or "MEADOW"))
+end)
+
+-- Training bar prompt opens the in-game training panel.
+task.spawn(function()
+    local world=workspace:WaitForChild("CritterRushWorld",20)
+    if world then
+        local bar=world:WaitForChild("PullUpBar",20)
+        if bar then
+            local prompt=bar:FindFirstChildOfClass("ProximityPrompt")
+            if prompt then prompt.Triggered:Connect(trainPanel) end
+        end
+    end
+end)
+</ProtectedString></Properties></Item></Item></Item>
+</roblox>
